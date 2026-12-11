@@ -1,0 +1,45 @@
+pretrained_path: pretrain/VoxCPM2/
+train_manifest: data/train.jsonl
+val_manifest: data/val.jsonl  # hold out 5-10 clips (not in train.jsonl); set to null if you have none
+sample_rate: 16000        # AudioVAE encoder input rate; must match audio_vae_config.sample_rate
+out_sample_rate: 48000    # AudioVAE decoder output rate; used for TensorBoard audio logging
+
+# Tuned for ~10 min single-speaker data (~60-100 clips of 3-15 s)
+# One epoch ≈ clips / batch_size ≈ 10 steps, so 400 steps ≈ 40 epochs.
+# Small data overfits fast: the best checkpoint is usually around step 150-300.
+# Listen to every saved checkpoint and pick the best; do NOT assume the last one is best.
+batch_size: 8
+grad_accum_steps: 1       # effective batch size = 8
+num_workers: 2
+num_iters: 400
+log_interval: 10
+valid_interval: 50
+save_interval: 50         # checkpoints at 50/100/.../400 for listening comparison
+learning_rate: 0.0001
+weight_decay: 0.01
+warmup_steps: 30
+max_steps: 400            # LR schedule length; keep equal to num_iters
+# per-sample cap = max_batch_tokens // batch_size = 512 tokens.
+# VoxCPM2 audio ≈ 6.25 tokens/s (16k / hop 640 / patch 4), so a 15 s clip ≈ 94 audio tokens + text: well within cap.
+max_batch_tokens: 4096
+gradient_checkpointing: true  # less activation memory, ~20-30% slower
+lora_frozen_bf16: true        # keep frozen base weights in bf16
+max_grad_norm: 1.0
+save_path: checkpoints/finetune_lora_10min
+tensorboard: logs/finetune_lora_10min
+lambdas:
+  loss/diff: 1.0
+  loss/stop: 1.0
+
+# LoRA configuration
+# r=16 instead of 32: fewer trainable params -> less overfitting on tiny data.
+# If timbre isn't close enough after ~300 steps, try r: 32 / alpha: 32.
+lora:
+  enable_lm: true
+  enable_dit: true
+  enable_proj: false
+  r: 16
+  alpha: 16
+  dropout: 0.0            # raise to 0.05 if you hear overfitting (artifacts, repetition) early
+
+hf_model_id: "openbmb/VoxCPM2"
