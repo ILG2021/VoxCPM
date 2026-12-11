@@ -16,6 +16,8 @@ Examples:
     python scripts/srt_to_jsonl.py --input-dir D:/raw/speakerA --output-dir data --dev-size 8
     python scripts/srt_to_jsonl.py --input-dir D:/raw/speakerB --output-dir data_b \
         --dev-size 5 --seed 123 --dataset-id 1
+    # short / fast speech: merge neighbouring cues into segments of up to 15 s
+    python scripts/srt_to_jsonl.py --input-dir D:/raw/speakerA --output-dir data --merge-to 15
 """
 
 import argparse
@@ -50,6 +52,10 @@ def parse_args():
                    help="Seconds of padding added before/after each cue, never overlapping neighbour cues (default: 0.1)")
     p.add_argument("--min-duration", type=float, default=1.0, help="Drop clips shorter than this many seconds (default: 1.0)")
     p.add_argument("--max-duration", type=float, default=20.0, help="Drop clips longer than this many seconds (0 = no limit, default: 20)")
+    p.add_argument("--merge-to", type=float, default=0.0,
+                   help="Merge consecutive cues into segments up to this many seconds (0 = off). Try 12-15 for short/fast speech")
+    p.add_argument("--merge-gap", type=float, default=0.8,
+                   help="Only merge cues separated by at most this much silence, in seconds (default: 0.8)")
     p.add_argument("--dataset-id", type=int, default=None, help="Optional dataset_id written into every record")
     p.add_argument("--absolute-paths", action="store_true", help="Write absolute audio paths into the jsonl")
     return p.parse_args()
@@ -70,6 +76,33 @@ def join_lines(lines):
         else:
             text += " " + line
     return text
+
+
+PUNCT_END = tuple("，。！？；：、,.!?;:…")
+
+
+def merge_cues(cues, merge_to: float, max_gap: float):
+    """Greedily merge consecutive cues into longer segments.
+
+    Neighbouring cues are joined while the silence between them is <= max_gap seconds and the
+    merged segment stays <= merge_to seconds. A comma is inserted where a cue has no trailing
+    punctuation, so the pause between the original cues is still reflected in the text.
+    """
+    if merge_to <= 0 or not cues:
+        return cues
+    merged = []
+    cur_s, cur_e, cur_t = cues[0]
+    for s, e, t in cues[1:]:
+        if s - cur_e <= max_gap and e - cur_s <= merge_to:
+            if not cur_t.endswith(PUNCT_END):
+                cur_t += "，" if CJK_RE.match(cur_t[-1]) else ","
+            cur_t = join_lines([cur_t, t])
+            cur_e = max(cur_e, e)
+        else:
+            merged.append((cur_s, cur_e, cur_t))
+            cur_s, cur_e, cur_t = s, e, t
+    merged.append((cur_s, cur_e, cur_t))
+    return merged
 
 
 def read_text(path: Path) -> str:
@@ -169,6 +202,8 @@ def main():
         if not cues:
             print(f"[skip] no valid cues in {srt_path}")
             continue
+        n_raw = len(cues)
+        cues = merge_cues(cues, args.merge_to, args.merge_gap)
 
         audio, sr = load_audio(audio_path, ffmpeg_sr=args.sample_rate or 48000)
         out_sr = args.sample_rate or sr
@@ -214,7 +249,8 @@ def main():
             total_sec += len(clip) / out_sr
 
         stats["clips"] += kept
-        print(f"[ok] {audio_path.name}: {kept}/{len(cues)} cues kept")
+        merged_note = f" (merged from {n_raw} cues)" if len(cues) != n_raw else ""
+        print(f"[ok] {audio_path.name}: {kept}/{len(cues)} segments kept{merged_note}")
 
     if not records:
         sys.exit("No clips were produced.")
