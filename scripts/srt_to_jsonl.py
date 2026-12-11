@@ -22,6 +22,8 @@ import argparse
 import json
 import random
 import re
+import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -102,16 +104,32 @@ def parse_srt(path: Path):
     return cues
 
 
-def load_audio(path: Path):
-    """Load audio as mono float32. soundfile first; librosa (needs ffmpeg for m4a/aac) as fallback."""
+def load_audio(path: Path, ffmpeg_sr: int = 48000):
+    """Load audio as mono float32.
+
+    soundfile handles wav/flac/mp3/ogg directly. Anything it can't open (m4a, aac, wma, ...)
+    is decoded by calling ffmpeg directly, resampled to ``ffmpeg_sr``.
+    """
     try:
         data, sr = sf.read(str(path), dtype="float32", always_2d=True)
         return data.mean(axis=1), sr
-    except Exception:
-        import librosa
-
-        data, sr = librosa.load(str(path), sr=None, mono=True)
-        return data.astype(np.float32), sr
+    except Exception as sf_err:
+        ffmpeg = shutil.which("ffmpeg")
+        if ffmpeg is None:
+            sys.exit(
+                f"\n[error] Cannot read {path}\n"
+                f"        soundfile: {sf_err}\n"
+                f"        Formats like m4a/aac need ffmpeg. Install it and make sure `ffmpeg -version` works\n"
+                f"        (e.g. `winget install Gyan.FFmpeg`, then reopen the terminal), or convert the file to wav."
+            )
+        proc = subprocess.run(
+            [ffmpeg, "-v", "error", "-nostdin", "-i", str(path), "-f", "f32le", "-ac", "1", "-ar", str(ffmpeg_sr), "-"],
+            capture_output=True,
+        )
+        if proc.returncode != 0 or not proc.stdout:
+            msg = proc.stderr.decode("utf-8", errors="replace").strip()
+            sys.exit(f"\n[error] ffmpeg failed to decode {path}:\n{msg}")
+        return np.frombuffer(proc.stdout, dtype=np.float32).copy(), ffmpeg_sr
 
 
 def find_srt(audio: Path):
@@ -152,7 +170,7 @@ def main():
             print(f"[skip] no valid cues in {srt_path}")
             continue
 
-        audio, sr = load_audio(audio_path)
+        audio, sr = load_audio(audio_path, ffmpeg_sr=args.sample_rate or 48000)
         out_sr = args.sample_rate or sr
         audio_len = len(audio) / sr
         # Unique, filesystem-safe prefix (includes sub-folders so same stems in different folders don't clash)
