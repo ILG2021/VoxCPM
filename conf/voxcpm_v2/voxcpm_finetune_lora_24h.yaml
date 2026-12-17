@@ -1,0 +1,47 @@
+# VoxCPM2 LoRA: ~24 h Khmer sermon recordings, RTX 5090 (32GB)
+# Starting point, not a benchmarked recipe: pick the final checkpoint by listening.
+pretrained_path: pretrain/VoxCPM2/
+train_manifest: data/train.jsonl
+val_manifest: data/val.jsonl  # hold out 50-100 clips (not in train.jsonl); set to null if you have none
+sample_rate: 16000        # AudioVAE encoder input rate; must match audio_vae_config.sample_rate
+out_sample_rate: 48000    # AudioVAE decoder output rate; used for TensorBoard audio logging
+
+# One epoch = clips / (batch_size * grad_accum_steps).
+# 24 h at ~9 s per clip = ~9600 clips = ~600 steps, so 3000 steps = ~5 epochs.
+# Get the real clip count with: python scripts/ljspeech_to_jsonl.py --root <dataset> --stats-only
+batch_size: 16            # if out of memory: batch_size 8, grad_accum_steps 2, max_batch_tokens 16384
+grad_accum_steps: 1       # effective batch size = 16
+num_workers: 4
+num_iters: 3000
+log_interval: 10
+valid_interval: 300
+save_interval: 300        # checkpoints at 300/600/.../3000 for listening comparison
+learning_rate: 0.0001     # lower to 0.00005 if pronunciation degrades or words get skipped/repeated
+weight_decay: 0.01
+warmup_steps: 200
+max_steps: 3000           # LR schedule length; keep equal to num_iters
+# Per-sample cap = max_batch_tokens // batch_size = 2048 tokens (text + audio); longer clips are DROPPED.
+# Audio is only ~6.25 tokens/s, but Khmer text can take many tokens, so keep this cap generous.
+# Check the "Filtering X / Y" line at startup: X should be close to 0 (no line = nothing dropped).
+max_batch_tokens: 32768
+gradient_checkpointing: true  # recompute layers in backward: much less activation memory, ~20-30% slower
+lora_frozen_bf16: true        # keep frozen base weights in bf16 instead of fp32
+max_grad_norm: 1.0        # gradient clipping max norm; 0 = disabled
+# Use a fresh directory per experiment: training auto-resumes from checkpoints found in save_path.
+save_path: checkpoints/finetune_lora_24h
+tensorboard: logs/finetune_lora_24h
+lambdas:
+  loss/diff: 1.0
+  loss/stop: 1.0
+
+# LoRA configuration
+lora:
+  enable_lm: true         # prosody, pacing, speaking style
+  enable_dit: true        # timbre and acoustic detail
+  enable_proj: false
+  r: 32                   # try r: 64 / alpha: 64 for multiple speakers or if style is not close enough
+  alpha: 32
+  dropout: 0.0
+
+# hf_model_id is also used to auto-download the model when pretrained_path is missing/incomplete
+hf_model_id: "openbmb/VoxCPM2"
