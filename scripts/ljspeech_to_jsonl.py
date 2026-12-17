@@ -12,10 +12,13 @@ Example:
     python scripts/ljspeech_to_jsonl.py --root D:/data/my_ljspeech --output new_data.jsonl
     python scripts/ljspeech_to_jsonl.py --root D:/data/my_ljspeech --output merged.jsonl \
         --merge-with train.jsonl --dataset-id 1
+    # only print duration statistics, write nothing
+    python scripts/ljspeech_to_jsonl.py --root D:/data/my_ljspeech --stats-only
 """
 
 import argparse
 import json
+import statistics
 import sys
 from pathlib import Path
 
@@ -27,17 +30,42 @@ def parse_args():
     p.add_argument("--root", required=True, help="Dataset root containing metadata file and wavs/ folder")
     p.add_argument("--metadata", default="metadata.csv", help="Metadata filename (relative to --root) or absolute path")
     p.add_argument("--wavs-dir", default="wavs", help="Audio folder (relative to --root) or absolute path")
-    p.add_argument("--output", required=True, help="Output jsonl path")
+    p.add_argument("--output", default="", help="Output jsonl path (required unless --stats-only)")
+    p.add_argument("--stats-only", action="store_true", help="Only print duration statistics, do not write any file")
     p.add_argument("--merge-with", default="", help="Existing jsonl to prepend to the output (original data kept as-is)")
     p.add_argument("--dataset-id", type=int, default=None, help="Optional dataset_id to tag the new samples with")
     p.add_argument("--min-duration", type=float, default=0.0, help="Drop clips shorter than this (seconds)")
     p.add_argument("--max-duration", type=float, default=0.0, help="Drop clips longer than this (seconds, 0 = no limit)")
-    return p.parse_args()
+    args = p.parse_args()
+    if not args.output and not args.stats_only:
+        p.error("--output is required unless --stats-only is given")
+    return args
 
 
 def resolve(root: Path, value: str) -> Path:
     path = Path(value)
     return path if path.is_absolute() else root / path
+
+
+def print_duration_stats(title: str, durations: list):
+    print(f"\n== {title} ==")
+    n = len(durations)
+    if n == 0:
+        print("No samples")
+        return
+    values = sorted(durations)
+    total = sum(values)
+    print(f"Samples : {n}")
+    print(f"Total   : {total / 3600:.2f} h ({total / 60:.1f} min, {total:.1f} s)")
+    print(f"Mean    : {total / n:.2f} s")
+    print(f"Median  : {statistics.median(values):.2f} s")
+    print(f"Min/Max : {values[0]:.2f} s / {values[-1]:.2f} s")
+    print("Distribution:")
+    edges = [0, 1, 3, 5, 10, 15, 20, 30, float("inf")]
+    for lo, hi in zip(edges, edges[1:]):
+        bucket = [d for d in values if lo <= d < hi]
+        label = f">= {lo} s" if hi == float("inf") else f"{lo}-{hi} s"
+        print(f"  {label:<8} {len(bucket):>8} ({len(bucket) / n:6.1%})  {sum(bucket) / 3600:8.2f} h")
 
 
 def main():
@@ -47,7 +75,7 @@ def main():
     wavs_dir = resolve(root, args.wavs_dir)
 
     stats = {"ok": 0, "bad_line": 0, "empty_text": 0, "missing": 0, "unreadable": 0, "too_short": 0, "too_long": 0}
-    total_sec = 0.0
+    durations = []
     records = []
 
     with open(metadata, "r", encoding="utf-8-sig") as f:
@@ -96,36 +124,52 @@ def main():
                 rec["dataset_id"] = args.dataset_id
             records.append(rec)
             stats["ok"] += 1
-            total_sec += duration
+            durations.append(duration)
 
-    out_path = Path(args.output)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    merged = 0
-    with open(out_path, "w", encoding="utf-8", newline="\n") as out:
-        if args.merge_with:
-            with open(args.merge_with, "r", encoding="utf-8-sig") as old:
-                for line in old:
-                    line = line.strip()
-                    if not line:
-                        continue
-                    if args.dataset_id is not None:
-                        # Mixed rows with/without dataset_id become None after HF json loading,
-                        # which crashes the training script, so give old rows an explicit id.
-                        rec = json.loads(line)
-                        rec.setdefault("dataset_id", 0)
-                        line = json.dumps(rec, ensure_ascii=False)
-                    out.write(line + "\n")
-                    merged += 1
-        for rec in records:
-            out.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    old_lines = []
+    old_durations = []
+    old_unknown = 0
+    if args.merge_with:
+        with open(args.merge_with, "r", encoding="utf-8-sig") as old:
+            for line in old:
+                line = line.strip()
+                if not line:
+                    continue
+                rec = json.loads(line)
+                if rec.get("duration") is None:
+                    old_unknown += 1
+                else:
+                    old_durations.append(float(rec["duration"]))
+                if args.dataset_id is not None:
+                    # Mixed rows with/without dataset_id become None after HF json loading,
+                    # which crashes the training script, so give old rows an explicit id.
+                    rec.setdefault("dataset_id", 0)
+                    line = json.dumps(rec, ensure_ascii=False)
+                old_lines.append(line)
 
-    print(f"New samples written: {stats['ok']} ({total_sec / 3600:.2f} h)")
-    if merged:
-        print(f"Existing samples kept from {args.merge_with}: {merged}")
+    if not args.stats_only:
+        out_path = Path(args.output)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(out_path, "w", encoding="utf-8", newline="\n") as out:
+            for line in old_lines:
+                out.write(line + "\n")
+            for rec in records:
+                out.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        print(f"New samples written: {stats['ok']}")
+        if old_lines:
+            print(f"Existing samples kept from {args.merge_with}: {len(old_lines)}")
+        print(f"Output: {out_path.resolve()}")
+
     skipped = {k: v for k, v in stats.items() if k != "ok" and v}
     if skipped:
         print(f"Skipped: {skipped}")
-    print(f"Output: {out_path.resolve()}")
+
+    print_duration_stats("New dataset", durations)
+    if args.merge_with:
+        print_duration_stats("Existing dataset", old_durations)
+        print_duration_stats("Merged total", old_durations + durations)
+        if old_unknown:
+            print(f"Note: {old_unknown} existing samples have no 'duration' field and are not counted above")
 
 
 if __name__ == "__main__":
